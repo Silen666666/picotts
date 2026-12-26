@@ -55,6 +55,11 @@ select,input[type=number],input[type=text],input[type=file]{width:100%;padding:8
 .sig i.f{background:#3fb950}
 .pfw{font-size:.72rem;color:#8b949e;min-width:34px;text-align:right;flex-shrink:0}
 .pfw.bad{color:#f85149;font-weight:700}
+.pbat{font-size:.72rem;flex-shrink:0;padding:1px 6px;border-radius:9px;border:1px solid #30363d;color:#8b949e;white-space:nowrap}
+.pbat.ok{color:#3fb950}
+.pbat.mid{color:#e3b341;border-color:#6e5a1a}
+.pbat.low{color:#f85149;border-color:#f85149;font-weight:700}
+.pbat.chg{color:#58a6ff;border-color:#1f4f8a}
 .fbtn{background:#21262d;color:#a8dadc;border:1px solid #30363d;border-radius:6px;padding:3px 7px;font-size:.72rem;cursor:pointer;flex-shrink:0}
 .fbtn:disabled{opacity:.35}
 .pnote{font-size:.75rem;color:#e3b341;margin:-2px 0 5px 17px}
@@ -386,13 +391,25 @@ function updateNameInputs(n,nl){
 
 // Node-Liste: Zeilen bleiben bestehen (nur Inhalt wird aktualisiert), damit "Finden" klickbar bleibt
 var rows={};
+// Akku-Anzeige je Node (ab v3.1, PKT_POWER): [Klasse, HTML, Tooltip] oder null
+// pw-Bits: 1=Akku gemessen 2=Ladegeraet/USB 4=Lademodus 8=fast leer 16=abgeschaltet
+function batInfo(n){
+  if(n.pw===undefined)return null;
+  var f=n.pw,p=(n.bat>=0)?n.bat:-1,v=n.mv?(n.mv/1000).toFixed(2)+' V':'';
+  if(!n.on&&(f&16))return ['low','Akku leer','Akku leer ('+v+') – Node hat sich abgeschaltet. Bitte laden.'];
+  if(!n.on&&(f&4))return ['chg','&#9889; l&auml;dt'+(p>=0?' '+p+' %':''),'Lademodus (Funk aus)'+(v?', '+v:'')+'. Vom Ladeger&auml;t nehmen oder Taste dr&uuml;cken = spielbereit.'];
+  if(!(f&1)||p<0)return (f&2)?['chg','&#9889; USB','Externe Versorgung (USB/Ladestation)']:null;
+  var cls=((f&8)||p<15)?'low':(p<40?'mid':'ok');
+  return [cls,((f&2)?'&#9889; ':'&#128267; ')+p+' %',v+((f&2)?' – Ladeger&auml;t/USB angeschlossen':'')+((f&8)?' – Akku fast leer, bald laden!':'')];
+}
+
 function renderNodes(nl,mfw){
   var nn=document.getElementById('nodeNames'),seen={};
   nl.forEach(function(n){
     var r=rows[n.id];
     if(!r){
       r=document.createElement('div');
-      r.innerHTML='<div class="pl"><span class="pdot"></span><span class="pname"></span><span class="pupd hidden" title="Firmware passt nicht zum Master (Update-Modus) &ndash; unten aktualisieren">Update n&ouml;tig</span><span class="psig"></span><span class="pfw"></span><button class="fbtn" onclick="ident('+n.id+')">Finden</button></div><div class="pnote hidden"></div>';
+      r.innerHTML='<div class="pl"><span class="pdot"></span><span class="pname"></span><span class="pupd hidden" title="Firmware passt nicht zum Master (Update-Modus) &ndash; unten aktualisieren">Update n&ouml;tig</span><span class="psig"></span><span class="pbat hidden"></span><span class="pfw"></span><button class="fbtn" onclick="ident('+n.id+')">Finden</button></div><div class="pnote hidden"></div>';
       rows[n.id]=r;
     }
     seen[n.id]=1;
@@ -409,13 +426,19 @@ R"rawliteral(    var sh=n.on?(n.local?'<span class="pstat" title="Taster und LED
 R"rawliteral(    var sh=n.on?sig(n.rssi,n.rssiN):'<span class="pstat">offline</span>';
 )rawliteral"
 #endif
-R"rawliteral(    if(c[3]._h!==sh){c[3].innerHTML=sh;c[3]._h=sh;}
+R"rawliteral(    if(!n.on&&n.pw!==undefined&&(n.pw&20))sh='<span class="pstat">'+((n.pw&16)?'aus (Akku leer)':'Lademodus')+'</span>';
+    if(c[3]._h!==sh){c[3].innerHTML=sh;c[3]._h=sh;}
+    var bi=batInfo(n),bh=bi?bi[1]:'';
+    c[4].className='pbat'+(bi?' '+bi[0]:' hidden');c[4].title=bi?bi[2]:'';
+    if(c[4]._h!==bh){c[4].innerHTML=bh;c[4]._h=bh;}
     var bad=!!(n.fw&&n.fw!==mfw);
-    c[4].className='pfw'+(bad?' bad':'');c[4].textContent=n.fw||'';c[4].title=bad?'andere Firmware als der Master ('+mfw+')':'Firmware';
-    c[5].disabled=!n.on;
-    var w=rstWarn(n.rst),pn=r.lastChild;
-    pn.className='pnote'+(w?'':' hidden')+(rstPower(n.rst)?' red':'');
-    pn.textContent=w?('⚠ Letzter Neustart: '+w):'';
+    c[5].className='pfw'+(bad?' bad':'');c[5].textContent=n.fw||'';c[5].title=bad?'andere Firmware als der Master ('+mfw+')':'Firmware';
+    c[6].disabled=!n.on;
+    var w=rstWarn(n.rst),pn=r.lastChild,notes=[];
+    if(w)notes.push('⚠ Letzter Neustart: '+w);
+    if(n.fits===false)notes.push('Anderes Board ('+(n.chip||'ESP32')+') als die gespeicherte Node-Firmware – wird beim Funk-Update übersprungen.');
+    pn.className='pnote'+(notes.length?'':' hidden')+(rstPower(n.rst)?' red':'');
+    pn.textContent=notes.join(' · ');
     if(r.parentNode!==nn)nn.appendChild(r);
   });
   for(var k in rows){if(!seen[k]){if(rows[k].parentNode)rows[k].parentNode.removeChild(rows[k]);delete rows[k];}}
@@ -429,6 +452,9 @@ function renderBanners(d,nl){
   var pw=[];nl.forEach(function(n){if(rstPower(n.rst))pw.push(n.id);});
   if(pw.length)b.push(['red','Brownout bei Node '+pw.join(', ')+' &ndash; Stromversorgung pr&uuml;fen (Netzteil, Kabel, Akku).']);
   if(rstPower(d.masterRst))b.push(['red','Master wurde wegen Unterspannung neu gestartet &ndash; Stromversorgung pr&uuml;fen!']);
+  var lb=[],off=[];nl.forEach(function(n){if(n.pw===undefined)return;if(n.on&&(n.pw&8))lb.push(n.id);if(!n.on&&(n.pw&16))off.push(n.id);});
+  if(lb.length)b.push(['red','Akku fast leer: Node '+lb.join(', ')+' &ndash; bald laden.']);
+  if(off.length)b.push(['red','Akku leer: Node '+off.join(', ')+' hat sich abgeschaltet &ndash; aufs Ladeger&auml;t stellen.']);
   var up=[];nl.forEach(function(n){if(n.on&&n.upd)up.push(n.id);});
   if(up.length)b.push(['','Node '+up.join(', ')+' im Update-Modus (Firmware passt nicht zum Master, spielt nicht mit) &ndash; unten &bdquo;Veraltete Nodes aktualisieren&ldquo;.']);
   var od=[];nl.forEach(function(n){if(n.on&&!n.upd&&n.fw&&n.fw!==d.masterFw)od.push(n.id);});
@@ -541,7 +567,7 @@ function renderFw(d,nl){
   dis('chBtn',!d.chAuto||roAct||auto||upBusy||run);
   if(!hasFs)return;
   var nf=d.nodeFw||{};
-  document.getElementById('nFw').textContent=nf.present?(nf.version+' ('+Math.round(nf.size/1024)+' KB)'):'keine';
+  document.getElementById('nFw').textContent=nf.present?(nf.version+(nf.chip?' für '+nf.chip:'')+' ('+Math.round(nf.size/1024)+' KB)'):'keine';
   document.getElementById('fsInfo').textContent=d.fs.ok?('Speicher: '+Math.round(d.fs.used/1024)+' von '+Math.round(d.fs.total/1024)+' KB belegt'):'Dateisystem nicht verfuegbar!';
   dis('mUpBtn',roAct||upBusy||run);dis('nUpBtn',roAct||upBusy||run||!d.fs.ok);dis('aUpBtn',roAct||upBusy||run);
   dis('roBtn1',roAct||upBusy||run||!nf.present);dis('roBtn2',roAct||upBusy||run||!nf.present);
@@ -580,7 +606,7 @@ function updateStatus(){
     // Node-Chips: gruen=verbunden, lila=Update-Modus, rot=offline
     var g=document.getElementById('nodesGrid');g.innerHTML='';
     if(nl.length===0){var ph=document.createElement('div');ph.className='nd';ph.textContent='–';g.appendChild(ph);}
-    nl.forEach(function(n){var dot=document.createElement('div');dot.className='nd'+(n.on?(n.upd?' upd':' on'):' off');dot.textContent=n.id;dot.title=n.name+(n.on?(n.upd?' (Update-Modus)':' (verbunden)'):' (offline)');g.appendChild(dot);});
+    nl.forEach(function(n){var dot=document.createElement('div');dot.className='nd'+(n.on?(n.upd?' upd':' on'):' off');dot.textContent=n.id;dot.title=n.name+(n.on?(n.upd?' (Update-Modus)':' (verbunden)'):((n.pw&4)?' (Lademodus)':((n.pw&16)?' (Akku leer)':' (offline)')));g.appendChild(dot);});
 
     // Spielerliste mit Verbindungsstatus, Signal, Firmware, Finden
     renderNodes(nl,d.masterFw);

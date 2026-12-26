@@ -1,9 +1,10 @@
 ╔══════════════════════════════════════════════════════════════════╗
-║              ESP CTF GAME – VERDRAHTUNGSSCHEMA  (v3.0)           ║
+║              ESP CTF GAME – VERDRAHTUNGSSCHEMA  (v3.1)           ║
 ╚══════════════════════════════════════════════════════════════════╝
 
   Ziel-Hardware: ESP32-WROOM-32 "NodeMCU" Board (30 Pins).
   Pins stehen in node/config.h (NEO_PIN, BUTTON_PIN).
+  Akku-Nodes mit Seeed XIAO ESP32-C6: siehe Teil F (ab v3.1).
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   A) NODE  (je 1× pro Spielstation)
@@ -130,3 +131,75 @@
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   v3 funkt per ESP-NOW in der ESP32-Variante und läuft nur noch auf ESP32-Boards.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  F) AKKU-NODE MIT SEEED XIAO ESP32-C6  (ab v3.1)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Arduino IDE: Board "XIAO_ESP32C6" – die Pins stellen sich in
+  node/config.h automatisch ein.
+
+  BELEGUNG (Draufsicht, USB-C oben)
+
+                        ┌──[USB-C]──┐
+   Akku-Messung ► D0 ───┤           ├─── 5V   ◄ nur Ladestation (über Diode)
+   Lade-Erkenn. ► D1 ───┤           ├─── GND
+   WS2812B IN   ► D2 ───┤   XIAO    ├─── 3V3     (frei)
+   TASTER       ► D3 ───┤  ESP32-C6 ├─── D10     (frei)
+                  D4 ───┤           ├─── D9      (frei)
+                  D5 ───┤           ├─── D8      (frei)
+                  D6 ───┤           ├─── D7      (frei)
+                        └───────────┘
+             Rückseite: Lötpads BAT+ und BAT− (Akku)
+
+
+  STROM / AKKU
+  ────────────
+   LiPo 3,7 V (MIT Schutzplatine)
+     (+) ──── Schalter ────┬──────────────► XIAO BAT+  (Lötpad)
+                           ├──────────────► WS2812B VCC
+                           └──[220 kΩ]──┬──[220 kΩ]──► GND
+                                        └────────────► D0   (Akku-Messung)
+                                        (optional 100 nF von D0 nach GND)
+     (−) ─────────────────────────────────► XIAO BAT−  (Lötpad) = GND
+
+   ⚠ Polarität des Akku-Steckers VOR dem Anschließen mit dem Multimeter
+     prüfen – JST-Stecker sind nicht einheitlich belegt!
+   ⚠ WS2812B an BAT+ (hinter dem Schalter), NICHT an 5V: der 5V-Pin ist
+     im Akkubetrieb ohne Spannung.
+   ⚠ Zum LADEN muss der Schalter EIN sein (sonst ist der Akku abgetrennt).
+
+
+  LADEGERÄT-ERKENNUNG (für den Lademodus)
+  ───────────────────────────────────────
+   XIAO 5V ──[68 kΩ]──┬──[100 kΩ]──► GND
+                      └────────────► D1
+
+   5 V am 5V-Pin (USB-C ODER Ladestation) → ca. 3,0 V an D1 → Lademodus.
+   Der 100-kΩ-Widerstand nach GND ist Pflicht (sonst "schwebt" D1).
+
+
+  WS2812B-8 und TASTER
+  ────────────────────
+   WS2812B IN  ──[300 Ω]── D2         Taster Pin 1 ── D3
+   WS2812B VCC ─────────── BAT+       Taster Pin 2 ── GND
+   WS2812B GND ─────────── GND        (interner Pull-Up, kein Widerstand)
+
+   Kondensator 100–470 µF zwischen VCC und GND der LED-Leiste empfohlen.
+
+
+  OPTIONAL: KABELLOSES LADEN (Qi- oder XKT-510-Empfänger)
+  ──────────────────────────────────────────────────────
+   Empfänger OUT+ ──►|── XIAO 5V       (Schottky-Diode SS14 / 1N5817,
+   Empfänger OUT− ────── GND            Strich/Kathode zum XIAO)
+
+   Die Diode verhindert, dass beim Einstecken von USB-C Strom zurück in
+   den Empfänger fließt. Die Ladegerät-Erkennung (D1) funktioniert für
+   USB-C und Ladestation gleich.
+
+
+  OHNE SPANNUNGSTEILER?
+  ─────────────────────
+   Fehlt der Teiler an D0: in node/config.h  BATTERY_MONITOR 0  setzen.
+   Fehlt der Teiler an D1: in node/config.h  CHARGE_MODE 0      setzen.

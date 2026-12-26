@@ -189,6 +189,13 @@ struct NodeInfo {
   uint8_t  ledTries;     // Anzahl Sendungen des aktuellen Zustands
   uint32_t ledSentAt;
   uint8_t  otaState, otaPct, otaErr;   // letzter PKT_OTA_STATUS
+  // Akku / Lademodus / Chip (PKT_POWER, ab v3.1)
+  bool     pwrSeen;      // PKT_POWER erhalten (aeltere Nodes senden keins)
+  uint16_t batMv;        // Akkuspannung (mV), 0 = nicht gemessen
+  uint8_t  batPct;       // Ladestand %, 0xFF = unbekannt
+  uint8_t  pwr;          // PWR_* Bits
+  uint16_t chip;         // Chip-Typ der Node (CHIP_*)
+  uint32_t pwrAt;        // Zeitpunkt des letzten PKT_POWER
 };
 NodeInfo nodes[MAX_NODES + 1];
 uint8_t  nodeCount = 0;              // hoechste bekannte ID (Luecken moeglich -> nodes[i].known pruefen)
@@ -401,6 +408,7 @@ uint32_t fsTotal = 0, fsUsed = 0;
 struct NodeFwInfo {
   bool     present;
   uint8_t  major, minor, patch, proto;
+  uint16_t chip;         // Chip-Typ, fuer den die Node-Firmware gebaut ist (CHIP_*)
   uint32_t size;
   char     version[16];
   char     md5[33];
@@ -1190,6 +1198,33 @@ void processPacket(const Packet& p, const uint8_t* mac, int8_t rssi, bool inAnim
         else                            Serial.printf("[OTA] Node %u: FEHLER %u\n", id, p.data[2]);
       }
       n.otaState = st; n.otaPct = p.data[1]; n.otaErr = p.data[2];
+      break;
+    }
+
+    case PKT_POWER: {   // ab v3.1: Akku, Ladegeraet, Chip-Typ (keine Antwort)
+      if (!senderOk(id, mac)) break;
+      NodeInfo& n = nodes[id];
+      uint8_t f = p.data[3];
+      // Lademodus/Abschaltung: die Node schaltet gleich den Funk ab -> nicht als "gehoert"
+      // zaehlen (sonst bliebe sie bis zum Timeout faelschlich "verbunden")
+      if (!(f & (PWR_CHARGE_MODE | PWR_SHUTDOWN))) nodeHeard(id, rssi);
+      uint8_t old = n.pwrSeen ? n.pwr : 0;
+      n.pwrSeen = true;
+      n.batMv   = (uint16_t)(p.data[0] | (p.data[1] << 8));
+      n.batPct  = (p.data[2] <= 100) ? p.data[2] : 0xFF;
+      n.pwr     = f;
+      n.chip    = (uint16_t)(p.data[4] | (p.data[5] << 8));
+      n.pwrAt   = millis();
+      if ((f & PWR_CHARGE_MODE) && !(old & PWR_CHARGE_MODE))
+        Serial.printf("[AKKU] Node %u geht in den Lademodus (%u %%)\n", id, n.batPct);
+      if ((f & PWR_SHUTDOWN) && !(old & PWR_SHUTDOWN))
+        Serial.printf("[AKKU] Node %u: Akku leer (%u mV) – schaltet sich ab\n", id, n.batMv);
+      if ((f & PWR_LOW) && !(old & PWR_LOW))
+        Serial.printf("[AKKU] Node %u: Akku fast leer (%u mV)\n", id, n.batMv);
+      if ((f & (PWR_CHARGE_MODE | PWR_SHUTDOWN)) && n.active) {
+        n.active = false;            // Node ist gleich weg: sofort als offline fuehren (wie Timeout)
+        Serial.printf("[NODE] Node %u offline (%s)\n", id, (f & PWR_SHUTDOWN) ? "Akku leer" : "Lademodus");
+      }
       break;
     }
 
@@ -2621,6 +2656,34 @@ uint32_t rdLE32(const uint8_t* b) {
   return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
+// Chip-Typen (Bytes 12..13 im .bin-Kopf). Nodes brauchen WLAN + ESP-NOW.
+const char* chipName(uint16_t c) {
+  switch (c) {
+    case CHIP_ESP32:   return "ESP32";
+    case CHIP_ESP32S2: return "ESP32-S2";
+    case CHIP_ESP32C3: return "ESP32-C3";
+    case CHIP_ESP32S3: return "ESP32-S3";
+    case CHIP_ESP32C2: return "ESP32-C2";
+    case CHIP_ESP32C6: return "ESP32-C6";
+    case CHIP_ESP32C5: return "ESP32-C5";
+    case 16:           return "ESP32-H2 (ohne WLAN)";
+    case 18:           return "ESP32-P4 (ohne WLAN)";
+    default:           return "unbekannten Chip";
+  }
+}
+
+bool nodeChipSupported(uint16_t c) {
+  return c == CHIP_ESP32 || c == CHIP_ESP32S2 || c == CHIP_ESP32C3 || c == CHIP_ESP32S3 ||
+         c == CHIP_ESP32C2 || c == CHIP_ESP32C6 || c == CHIP_ESP32C5;
+}
+
+// Chip einer Node: aus PKT_POWER (ab v3.1). Aeltere Nodes (v3.0) melden keinen Chip –
+// es gab sie nur fuer den klassischen ESP32.
+uint16_t nodeChip(const NodeInfo& n) { return n.pwrSeen ? n.chip : (uint16_t)CHIP_ESP32; }
+
+// Passt die gespeicherte Node-Firmware zum Chip dieser Node?
+bool nodeFwFits(const NodeInfo& n) { return nodeFw.present && nodeChip(n) == nodeFw.chip; }
+
 // Prueft den Kopf (IMG_HDR_LEN Bytes) einer hochgeladenen Firmware.
 // Leerer String = ok, sonst deutsche Fehlermeldung. d = gelesene Kennung.
 String imageCheck(const uint8_t* h, uint8_t wantRole, CtfFwDesc& d) {
@@ -2631,7 +2694,14 @@ String imageCheck(const uint8_t* h, uint8_t wantRole, CtfFwDesc& d) {
   if (h[0] != 0xE9)                 return "Keine ESP32-Firmware-Datei" + use;
   if (h[0x20] == 0x50)              return "Das ist der Bootloader (.bootloader.bin)" + use;
   if (h[1] < 1 || h[1] > 16)        return "Ungueltiger Firmware-Kopf" + use;
-  if ((h[12] | (h[13] << 8)) != 0)  return "Firmware ist fuer einen anderen Chip (nicht ESP32)" + use;
+  {
+    uint16_t chip = (uint16_t)(h[12] | (h[13] << 8));
+    // Master: nur klassischer ESP32. Nodes: jeder ESP32-Typ mit WLAN/ESP-NOW (z.B. XIAO ESP32-C6).
+    if (wantRole == CTF_ROLE_MASTER && chip != CHIP_ESP32)
+      return "Diese Datei ist fuer einen " + String(chipName(chip)) + " gebaut – der Master ist ein ESP32 (Board 'ESP32 Dev Module')" + use;
+    if (wantRole == CTF_ROLE_NODE && !nodeChipSupported(chip))
+      return "Firmware ist fuer einen nicht unterstuetzten Chip (" + String(chipName(chip)) + ")" + use;
+  }
   if (rdLE32(h + 0x20) != 0xABCD5432UL) return "Keine gueltige ESP32-App" + use;
   memcpy(&d, h + CTF_DESC_OFFSET, sizeof(CtfFwDesc));
   d.version[sizeof(d.version) - 1] = 0;
@@ -2725,6 +2795,7 @@ void loadNodeFwMeta() {
       Serial.printf("[FW] %s\n", fwMsg.c_str());
       return;
     }
+    nodeFw.chip = (uint16_t)(h[12] | (h[13] << 8));
   }
   nodeFw.present = true;
   nodeFw.major = a; nodeFw.minor = b; nodeFw.patch = c; nodeFw.proto = pr;
@@ -2843,6 +2914,7 @@ void webHandleNodeFwUpload() {
     upMd5.calculate();
     nodeFw.major = upDesc.major; nodeFw.minor = upDesc.minor; nodeFw.patch = upDesc.patch;
     nodeFw.proto = upDesc.proto; nodeFw.size = upTotal;
+    nodeFw.chip  = (uint16_t)(upHdr[12] | (upHdr[13] << 8));
     memcpy(nodeFw.version, upDesc.version, 16); nodeFw.version[15] = 0;
     String md5 = upMd5.toString();
     strncpy(nodeFw.md5, md5.c_str(), 32); nodeFw.md5[32] = 0;
@@ -2854,8 +2926,8 @@ void webHandleNodeFwUpload() {
     }
     nodeFw.present = true;
     upDone = true;
-    upMsg = "Node-Firmware " + String(nodeFw.version) + " gespeichert (" + String(nodeFw.size) + " Bytes)."
-          + protoNote(upDesc, CTF_ROLE_NODE);
+    upMsg = "Node-Firmware " + String(nodeFw.version) + " fuer " + String(chipName(nodeFw.chip)) + " gespeichert ("
+          + String(nodeFw.size) + " Bytes)." + protoNote(upDesc, CTF_ROLE_NODE);
     Serial.printf("[FW] %s MD5 %s\n", upMsg.c_str(), nodeFw.md5);
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     // Achtung: ABORTED kommt auch NACH einem erfolgreichen END, wenn der Browser
@@ -2918,7 +2990,9 @@ void webHandleFwGet() {
 // Veraltet = andere Version als die gespeicherte Node-Firmware. Eine Node im Update-Modus,
 // die diese Version schon hat, kann durch erneutes Flashen nicht besser werden
 // (dann passt die gespeicherte Firmware nicht zum Master -> passende node.ino.bin hochladen).
-bool nodeOutdated(const NodeInfo& n) { return !fwEqualsStored(n); }
+// Nodes mit anderem Chip (z.B. ESP32 NodeMCU, wenn die gespeicherte Firmware fuer den
+// XIAO ESP32-C6 gebaut ist) werden nie geflasht – die Node wuerde die Datei ohnehin ablehnen.
+bool nodeOutdated(const NodeInfo& n) { return nodeFwFits(n) && !fwEqualsStored(n); }
 
 void rolloutStart(bool force) {
   if (rolloutActive) return;
@@ -2927,6 +3001,7 @@ void rolloutStart(bool force) {
   if (!fsOk || !nodeFw.present) { fwMsg = "Keine Node-Firmware gespeichert."; return; }
   if (!espNowOk) { fwMsg = "Rollout nicht moeglich: Funk (ESP-NOW) laeuft nicht – Master neu starten."; return; }
   roQLen = 0; roQPos = 0;
+  uint8_t otherChip = 0;
   for (uint8_t i = 0; i <= MAX_NODES; i++) { roState[i] = 0; roErr[i] = 0; }
   for (uint8_t i = 1; i <= nodeCount; i++) {   // nodeCount <= MAX_NODES -> roQueue reicht
     NodeInfo& n = nodes[i];
@@ -2934,16 +3009,20 @@ void rolloutStart(bool force) {
 #if MASTER_IS_NODE
     if (isLocal(i)) continue;   // Master-Station = Master-Firmware, wird nur mit dem Master aktualisiert
 #endif
+    if (!nodeFwFits(n)) { otherChip++; continue; }   // anderes Board -> passt nicht
     if (!force && !nodeOutdated(n)) continue;
     roQueue[roQLen++] = i;
     roState[i] = 1;
   }
+  String chipNote = otherChip ? " " + String(otherChip) + " Node(s) mit anderem Board uebersprungen (Firmware ist fuer "
+                                + String(chipName(nodeFw.chip)) + ")." : String("");
   if (roQLen == 0) {
-    fwMsg = force ? String("Keine aktiven Nodes.") : "Alle aktiven Nodes haben bereits Version " + String(nodeFw.version) + ".";
+    fwMsg = (force ? String("Keine passenden aktiven Nodes.")
+                   : "Alle passenden aktiven Nodes haben bereits Version " + String(nodeFw.version) + ".") + chipNote;
     return;
   }
   rolloutActive = true; roCancel = false; roForce = force; roPhase = RO_IDLE; roCur = 0;
-  fwMsg = "Rollout gestartet: " + String(roQLen) + " Node(s) – bitte eingeschaltet lassen.";
+  fwMsg = "Rollout gestartet: " + String(roQLen) + " Node(s) – bitte eingeschaltet lassen." + chipNote;
   Serial.printf("[ROLLOUT] Start (%s): %u Node(s), Version %s\n", force ? "alle" : "veraltete", roQLen, nodeFw.version);
 }
 
@@ -3300,6 +3379,17 @@ void webHandleStatus() {
     if (n.fw[0] || n.fw[1] || n.fw[2]) { j += n.fw[0]; j += '.'; j += n.fw[1]; j += '.'; j += n.fw[2]; }
     j += "\",\"rst\":"; j += n.resetReason;
     j += ",\"flags\":"; j += n.flags;
+    if (n.pwrSeen) {   // ab v3.1: Akku / Lademodus / Board
+      j += ",\"bat\":"; j += (n.batPct <= 100 ? (int)n.batPct : -1);
+      j += ",\"mv\":"; j += n.batMv;
+      j += ",\"pw\":"; j += n.pwr;
+      j += ",\"chip\":"; jsonStr(j, chipName(n.chip));
+    }
+    bool fits = !nodeFw.present || nodeFwFits(n);   // passt die gespeicherte Node-Firmware zum Board?
+#if MASTER_IS_NODE
+    if (isLocal(i)) fits = true;                    // Master-Station: wird mit dem Master aktualisiert
+#endif
+    j += ",\"fits\":"; j += (fits ? "true" : "false");
     j += ",\"ota\":{\"st\":"; j += n.otaState; j += ",\"pct\":"; j += n.otaPct; j += ",\"err\":"; j += n.otaErr; j += '}';
     j += ",\"inGame\":"; j += (inGame[i] ? "true" : "false");
     j += ",\"ack\":"; j += (n.ledAcked == n.ledSeq ? "true" : "false");
@@ -3403,6 +3493,7 @@ void webHandleStatus() {
   j += ",\"total\":"; j += fsTotal; j += ",\"used\":"; j += fsUsed; j += '}';
   j += ",\"nodeFw\":{\"present\":"; j += (nodeFw.present ? "true" : "false");
   j += ",\"version\":"; jsonStr(j, nodeFw.present ? nodeFw.version : "");
+  j += ",\"chip\":"; jsonStr(j, nodeFw.present ? chipName(nodeFw.chip) : "");
   j += ",\"size\":"; j += nodeFw.size; j += '}';
   j += ",\"rollout\":{\"active\":"; j += (rolloutActive ? "true" : "false");
   j += ",\"cancel\":"; j += (roCancel ? "true" : "false");

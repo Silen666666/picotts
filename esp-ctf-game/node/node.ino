@@ -1,6 +1,6 @@
 /*
  * ESP CTF Game – Node Firmware (v3, ESP-NOW)
- * Nur ESP32.
+ * ESP32-Familie: ESP32 NodeMCU ("ESP32 Dev Module") oder Seeed XIAO ESP32-C6 ("XIAO_ESP32C6").
  *
  * Each node:
  *   - Sucht den Master per WLAN-Scan (SSID aus config.h) und funkt dann per ESP-NOW auf
@@ -13,12 +13,20 @@
  *   - Update per USB oder vom Master (die Node verbindet sich dafuer kurz mit dem Master-WLAN)
  *   - Update-Modus: passt das Spiel-Protokoll nicht zum Master, kann die Node nur aktualisiert werden
  *
+ *   - Akkuanzeige (Spannungsteiler an BAT+) und Lademodus (ab v3.1, z.B. XIAO ESP32-C6):
+ *     USB-C/Ladestation erkannt -> Funk + LEDs aus, alle 10 s kurz der Ladestand.
+ *     Taste druecken = trotzdem spielen. Vom Ladegeraet nehmen = Node meldet sich wieder an.
+ *     Akku leer -> Node schaltet sich ab (Tiefentladeschutz), Ladegeraet weckt sie wieder.
+ *
  * LED:  gelb blinkt      = sucht den Master
  *       blau langsam     = Master gefunden, wartet auf Anmeldung
  *       gruen Blitz      = angemeldet
  *       lila langsam     = Update-Modus ("Update noetig")
  *       lila Balken      = Update laeuft
  *       rot blinkt (2 s) = Update fehlgeschlagen
+ *       Lademodus        = alle 10 s fuer 3 s ein Balken: 1-8 LEDs = Ladestand,
+ *                          oberste LED blinkt = laedt, alles gruen = voll
+ *       3x rot           = Akku leer, Node schaltet sich ab
  */
 
 // config.h MUSS zuerst kommen – definiert LED_NEOPIXEL, Pins, etc.
@@ -68,6 +76,44 @@
 #ifndef WDT_TIMEOUT_S
   #define WDT_TIMEOUT_S 30
 #endif
+// Akku / Lademodus (ab v3.1) – fehlen sie in einer alten config.h: aus
+#ifndef BATTERY_MONITOR
+  #define BATTERY_MONITOR 0
+#endif
+#ifndef BAT_ADC_PIN
+  #define BAT_ADC_PIN 34
+#endif
+#ifndef BAT_DIVIDER
+  #define BAT_DIVIDER 2.0f
+#endif
+#ifndef BAT_CAL
+  #define BAT_CAL 1.00f
+#endif
+#ifndef CHARGE_MODE
+  #define CHARGE_MODE 0
+#endif
+#ifndef PWR_DETECT_PIN
+  #define PWR_DETECT_PIN 35
+#endif
+#ifndef BAT_LOW_MV
+  #define BAT_LOW_MV 3500
+#endif
+#ifndef BAT_CUTOFF_MV
+  #define BAT_CUTOFF_MV 3300
+#endif
+#ifndef BAT_FULL_MV
+  #define BAT_FULL_MV 4150
+#endif
+#ifndef CHARGE_SHOW_EVERY_S
+  #define CHARGE_SHOW_EVERY_S 10
+#endif
+#ifndef CHARGE_BRIGHTNESS
+  #define CHARGE_BRIGHTNESS 25
+#endif
+#ifndef XIAO_EXT_ANTENNA
+  #define XIAO_EXT_ANTENNA 0
+#endif
+#define LED_BRIGHTNESS 80   // Helligkeit im Spiel
 
 #include "protocol.h"
 
@@ -80,6 +126,7 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
+#include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include <stddef.h>
@@ -516,8 +563,11 @@ void onNowSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
   if (status != ESP_NOW_SEND_SUCCESS) txFail = txFail + 1;
 }
 
+bool radioOn = false;   // radioStart() erfolgreich und noch nicht gestoppt
+
 // WLAN als Station starten (NICHT verbunden) + ESP-NOW. false = Fehler.
 bool radioStart() {
+  radioOn = true;        // auch bei Fehler: radioStop() raeumt Teilstarts auf
   WiFi.persistent(false);        // WLAN-Daten nicht im Flash speichern
   WiFi.setAutoReconnect(false);  // nur fuer Updates verbunden – nie selbst neu verbinden
   WiFi.setSleep(false);          // Funk-Stromsparmodus AUS (sonst verpasste Pakete)
@@ -531,12 +581,15 @@ bool radioStart() {
 }
 
 void radioStop() {
+  if (!radioOn) return;
+  radioOn = false;
   esp_now_deinit();
   WiFi.mode(WIFI_OFF);
 }
 
 bool masterAttach();
 void rxFlush();
+void enterSearch(const char *why, uint32_t regJitterMs, bool masterAlive);
 
 // Funk komplett neu starten (wie beim Einschalten) und wieder auf den Master-Kanal.
 // Klappt das nicht, startet die Node neu (danach sucht sie den Master wieder).
@@ -656,6 +709,279 @@ void sendStatus() {
 
 void sendOtaStatus(uint8_t st, uint8_t pct, uint8_t err) {
   sendPkt(PKT_OTA_STATUS, myId, st, pct, err);
+}
+
+// ─────────────────────────────────────────────────────────────
+// Akku + Lademodus (ab v3.1)
+//  - Akku: Spannungsteiler an BAT+ -> BAT_ADC_PIN (BATTERY_MONITOR 1)
+//  - Ladegeraet: Spannungsteiler am 5V-Pin -> PWR_DETECT_PIN (CHARGE_MODE 1).
+//    USB-C und Ladestation liefern beide Strom an den 5V-Pin.
+//  - Lademodus: Funk + LEDs aus (der Ladestrom geht in den Akku, keine Wärme,
+//    keine LED-Last am Akku), alle CHARGE_SHOW_EVERY_S kurz der Ladestand.
+// ─────────────────────────────────────────────────────────────
+#define POWER_INTERVAL_MS   10000UL   // PKT_POWER an den Master
+#define BAT_SAMPLE_MS        2000UL   // Akku messen
+#define BAT_LOG_MS          60000UL   // Akkuwert im Seriellen Monitor
+#define PWR_DEBOUNCE_MS      1500UL   // Ladegeraet-Erkennung muss so lange stabil sein
+#define CUTOFF_CONFIRM_MS   20000UL   // so lange unter BAT_CUTOFF_MV -> abschalten
+#define CHARGE_SHOW_MS       3000UL   // Ladestand so lange zeigen
+#define BAT_VALID_MIN_MV     2800     // darunter: keine (plausible) Akkumessung
+#define BAT_VALID_MAX_MV     4500
+#define BAT_MAX_SPREAD_MV     300     // Messwerte streuen mehr -> Eingang offen? -> ungueltig
+
+uint16_t batMv          = 0;      // geglaettete Akkuspannung (mV), 0 = keine gueltige Messung
+uint8_t  batPct         = 0xFF;   // Ladestand %, 0xFF = unbekannt
+bool     batLow         = false;
+float    batFilt        = 0;
+uint32_t lastBatSample  = 0;
+uint32_t lastBatLog     = 0;
+uint32_t cutoffSince    = 0;      // seit wann unter BAT_CUTOFF_MV (0 = nicht)
+bool     extPower       = false;  // Ladegeraet/USB erkannt (entprellt)
+bool     extRaw         = false;
+uint32_t extRawSince    = 0;
+bool     chargeMode     = false;  // Lademodus aktiv (Funk aus)
+bool     chargeOverride = false;  // Taste im Lademodus: spielen trotz Ladegeraet (bis es entfernt wird)
+uint32_t chgNextShow    = 0;
+uint32_t chgShowUntil   = 0;
+uint32_t chgFrameShown  = 0xFFFFFFFFUL;   // zuletzt gezeichnetes Bild der Ladeanzeige
+uint8_t  pwrSentFlags   = 0xFF;   // zuletzt an den Master gemeldete PWR-Bits
+uint32_t lastPowerSent  = 0;
+
+// LiPo-Ruhespannung -> Ladestand (grobe Kennlinie, Zwischenwerte linear)
+static const uint16_t LIPO_MV[]  = {3300, 3500, 3600, 3700, 3750, 3800, 3850, 3900, 3950, 4000, 4050, 4100, 4150, 4200};
+static const uint8_t  LIPO_PCT[] = {   0,    5,   10,   18,   25,   35,   45,   55,   63,   72,   80,   88,   95,  100};
+
+uint8_t lipoPercent(uint16_t mv) {
+  const uint8_t n = sizeof(LIPO_MV) / sizeof(LIPO_MV[0]);
+  if (mv <= LIPO_MV[0]) return 0;
+  if (mv >= LIPO_MV[n - 1]) return 100;
+  for (uint8_t i = 1; i < n; i++) {
+    if (mv <= LIPO_MV[i]) {
+      uint32_t span = LIPO_MV[i] - LIPO_MV[i - 1];
+      return (uint8_t)(LIPO_PCT[i - 1] + (uint32_t)(LIPO_PCT[i] - LIPO_PCT[i - 1]) * (mv - LIPO_MV[i - 1]) / span);
+    }
+  }
+  return 100;
+}
+
+// Ladegeraet-Pin roh lesen (ohne Spannungsteiler = offen: dann CHARGE_MODE 0 setzen!)
+bool pwrDetectRaw() {
+#if CHARGE_MODE
+  return digitalRead(PWR_DETECT_PIN) == HIGH;
+#else
+  return false;
+#endif
+}
+
+// Eine Akkumessung (Mittel aus 8 Werten). 0 = keine/unplausible Messung.
+uint16_t batReadMv() {
+#if BATTERY_MONITOR
+  uint32_t sum = 0, mn = 0xFFFFFFFFUL, mx = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    uint32_t v = analogReadMilliVolts(BAT_ADC_PIN);
+    sum += v;
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  float scale = BAT_DIVIDER * BAT_CAL;
+  float mv    = (float)sum / 8.0f * scale;
+  if ((float)(mx - mn) * scale > BAT_MAX_SPREAD_MV) return 0;   // streut stark: Eingang offen?
+  if (mv < BAT_VALID_MIN_MV || mv > BAT_VALID_MAX_MV) return 0;
+  return (uint16_t)(mv + 0.5f);
+#else
+  return 0;
+#endif
+}
+
+uint8_t powerFlags() {
+  uint8_t f = 0;
+  if (batMv)      f |= PWR_HAS_BATT;
+  if (extPower)   f |= PWR_EXT;
+  if (chargeMode) f |= PWR_CHARGE_MODE;
+  if (batLow)     f |= PWR_LOW;
+  return f;
+}
+
+void sendPower(uint8_t extra) {
+  lastPowerSent = millis();
+  if (myId == 0) return;
+  uint8_t f = powerFlags() | extra;
+  pwrSentFlags = f & ~PWR_SHUTDOWN;
+  uint16_t chip = (uint16_t)OTA_CHIP_ID;
+  sendPkt(PKT_POWER, myId, (uint8_t)(batMv & 0xFF), (uint8_t)(batMv >> 8), batPct, f,
+          (uint8_t)(chip & 0xFF), (uint8_t)(chip >> 8));
+}
+
+// Akku messen + glaetten (alle BAT_SAMPLE_MS)
+void batService(bool force) {
+  uint32_t now = millis();
+  if (!force && now - lastBatSample < BAT_SAMPLE_MS) return;
+  lastBatSample = now;
+  uint16_t mv = batReadMv();
+  if (mv == 0) {                       // keine gueltige Messung
+    batMv = 0; batPct = 0xFF; batFilt = 0; batLow = false; cutoffSince = 0;
+    return;
+  }
+  if (batFilt <= 0 || force) batFilt = mv;            // erster Wert / Sprung (Ladegeraet an/ab)
+  else                       batFilt += ((float)mv - batFilt) / 4.0f;   // ~8 s Glaettung
+  batMv  = (uint16_t)(batFilt + 0.5f);
+  batPct = lipoPercent(batMv);
+  // Warnung mit Hysterese (beim Laden nie "fast leer")
+  if (extPower)                               batLow = false;
+  else if (batMv < BAT_LOW_MV)                batLow = true;
+  else if (batMv > BAT_LOW_MV + 100)          batLow = false;
+  if (now - lastBatLog >= BAT_LOG_MS || lastBatLog == 0) {
+    lastBatLog = now;
+    Serial.printf("[AKKU] %u.%02u V (%u %%)%s%s\n", batMv / 1000, (batMv % 1000) / 10, batPct,
+                  extPower ? ", Ladegeraet/USB angeschlossen" : "", batLow ? " – FAST LEER" : "");
+  }
+}
+
+// Akku leer: Master informieren, 3x rot, Funk aus, Tiefschlaf.
+// Aufwachen: Ladegeraet anschliessen (PWR_DETECT_PIN) oder Reset/Schalter.
+void shutdownLowBattery() {
+  Serial.printf("[AKKU] Akku leer (%u mV) – Node schaltet sich ab (Tiefentladeschutz)\n", batMv);
+  if (!chargeMode && myId != 0) {
+    for (uint8_t i = 0; i < 3; i++) { sendPower(PWR_SHUTDOWN); delay(20); }
+  }
+  for (uint8_t i = 0; i < 3; i++) {
+    applyColor(COLORS[COL_RED]); delay(250);
+    applyColor(0);               delay(250);
+  }
+  if (!chargeMode) radioStop();
+  Serial.flush();
+#if CHARGE_MODE
+  if (esp_sleep_is_valid_wakeup_gpio((gpio_num_t)PWR_DETECT_PIN)) {
+    esp_sleep_enable_ext1_wakeup_io(1ULL << PWR_DETECT_PIN, ESP_EXT1_WAKEUP_ANY_HIGH);
+    Serial.println("[AKKU] Aufwachen durch Ladegeraet/USB aktiviert");
+  }
+#endif
+  esp_deep_sleep_start();
+}
+
+// Tiefentladeschutz: 20 s lang unter BAT_CUTOFF_MV und kein Ladegeraet -> abschalten
+void cutoffService() {
+#if BATTERY_MONITOR
+  // extRaw: Ladegeraet gerade angesteckt (noch nicht entprellt) -> auch nicht abschalten
+  if (BAT_CUTOFF_MV == 0 || batMv == 0 || extPower || extRaw || batMv >= BAT_CUTOFF_MV) { cutoffSince = 0; return; }
+  uint32_t now = millis();
+  if (cutoffSince == 0) { cutoffSince = now | 1UL; return; }
+  if (now - cutoffSince >= CUTOFF_CONFIRM_MS) shutdownLowBattery();
+#endif
+}
+
+void enterChargeMode(const char *why) {
+  if (chargeMode) return;
+  Serial.printf("[AKKU] Lademodus (%s): Funk und LEDs aus. Taste druecken = trotzdem spielen.\n", why);
+  chargeMode = true;
+  batService(true);
+  if (myId != 0) {                     // Master: Node laedt (Web-UI zeigt "laedt" statt "offline")
+    for (uint8_t i = 0; i < 3; i++) { sendPower(0); delay(15); }
+  }
+  btnPending   = false;
+  otaRequested = false;
+  scanAbort();
+  radioStop();
+  nodeMode = MODE_SEARCH;              // nach dem Lademodus neu anmelden
+  myId     = 0;
+#ifdef LED_NEOPIXEL
+  strip.setBrightness(CHARGE_BRIGHTNESS);
+#endif
+  applyColor(0);
+  chgNextShow   = millis();            // Ladestand sofort einmal zeigen
+  chgShowUntil  = 0;
+  chgFrameShown = 0xFFFFFFFFUL;
+}
+
+void exitChargeMode(const char *why, bool override) {
+  if (!chargeMode) return;
+  chargeMode     = false;
+  chargeOverride = override;
+  Serial.printf("[AKKU] Lademodus beendet (%s) – melde mich beim Master an\n", why);
+#ifdef LED_NEOPIXEL
+  strip.setBrightness(LED_BRIGHTNESS);
+#endif
+  applyColor(0);
+  if (!radioStart()) {
+    Serial.println("[FUNK] Funk laesst sich nicht starten – Neustart der Node");
+    delay(200);
+    ESP.restart();
+  }
+  if (haveMaster) masterAttach();
+  else            cacheLoad();
+  rxFlush();
+  ledForceRedraw();
+  led.dirty = true;
+  enterSearch(why, 300, false);
+}
+
+// Ladegeraet-Erkennung (entprellt) + Akku. Laeuft in jedem Modus.
+void powerService() {
+  uint32_t now = millis();
+#if CHARGE_MODE
+  bool raw = pwrDetectRaw();
+  if (raw != extRaw) { extRaw = raw; extRawSince = now; }
+  if (extRaw != extPower && now - extRawSince >= PWR_DEBOUNCE_MS) {
+    extPower = extRaw;
+    batService(true);                  // Spannung springt beim Anstecken/Abziehen
+    if (extPower) {
+      Serial.println("[AKKU] Ladegeraet/USB erkannt");
+      if (!chargeOverride) enterChargeMode("Ladegeraet/USB erkannt");
+    } else {
+      Serial.println("[AKKU] Ladegeraet/USB entfernt");
+      chargeOverride = false;
+      exitChargeMode("vom Ladegeraet genommen", false);
+    }
+  }
+#endif
+  batService(false);
+  cutoffService();
+  // Master informieren: regelmaessig und sofort bei Aenderung
+  if (!chargeMode && nodeMode != MODE_SEARCH && myId != 0 &&
+      (now - lastPowerSent >= POWER_INTERVAL_MS || powerFlags() != pwrSentFlags))
+    sendPower(0);
+}
+
+// Ladeanzeige: alle CHARGE_SHOW_EVERY_S fuer CHARGE_SHOW_MS ein Balken, sonst aus.
+// 1..NEO_COUNT LEDs = Ladestand (rot < 20 %, orange < 50 %, sonst gruen),
+// oberste LED blinkt = laedt, alles gruen ruhig = voll.
+void chargeDisplayService() {
+  uint32_t now = millis();
+  if ((int32_t)(now - chgNextShow) >= 0) {
+    chgShowUntil = now + CHARGE_SHOW_MS;
+    chgNextShow  = now + (uint32_t)CHARGE_SHOW_EVERY_S * 1000UL;
+  }
+  bool showing  = (int32_t)(now - chgShowUntil) < 0;
+  bool full     = batMv >= BAT_FULL_MV;
+  bool blinkOn  = ((now / 500) % 2) == 0;
+  uint8_t lit   = 0;
+  if (batPct != 0xFF) {
+    lit = (uint8_t)(((uint16_t)batPct * NEO_COUNT + 50) / 100);
+    if (lit < 1) lit = 1;
+    if (lit > NEO_COUNT) lit = NEO_COUNT;
+  }
+  // Bild-Kennung: nur neu zeichnen, wenn sich etwas aendert
+  uint32_t frame = showing ? (1UL | ((uint32_t)lit << 1) | ((uint32_t)full << 5) |
+                              ((uint32_t)(blinkOn && !full) << 6) | ((uint32_t)(batPct == 0xFF) << 7) |
+                              ((uint32_t)(batPct < 20) << 8) | ((uint32_t)(batPct < 50) << 9)) : 0;
+  if (frame == chgFrameShown) return;
+  chgFrameShown = frame;
+  if (!showing) { applyColor(0); return; }
+  uint32_t col = full ? COLORS[COL_GREEN] : (batPct < 20 ? COLORS[COL_RED] : (batPct < 50 ? COLORS[COL_ORANGE] : COLORS[COL_GREEN]));
+#ifdef LED_NEOPIXEL
+  strip.clear();
+  if (batPct == 0xFF) {                // keine Akkumessung: nur "laedt" (erste LED blinkt gruen)
+    if (blinkOn) strip.setPixelColor(0, COLORS[COL_GREEN]);
+  } else {
+    for (uint8_t i = 0; i < lit; i++) {
+      bool top = (i == lit - 1) && !full;
+      if (!top || blinkOn) strip.setPixelColor(i, col);
+    }
+  }
+  strip.show();
+#else
+  applyColor((batPct == 0xFF || full || blinkOn) ? (batPct == 0xFF ? COLORS[COL_GREEN] : col) : 0);
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -867,6 +1193,8 @@ void handlePacket(const Packet &p) {
       }
       markFwValid("Registrierung");
       sendStatus();
+      pwrSentFlags = 0xFF;
+      sendPower(0);                             // Akku, Ladegeraet, Chip-Typ an den Master
       return;
     }
 
@@ -1327,10 +1655,12 @@ void setup() {
   Serial.printf("MAC %02X:%02X:%02X:%02X:%02X:%02X, Reset-Grund %u (%s)\n",
                 myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5],
                 resetReason, resetReasonText(resetReason));
+  bool fwPending = false;   // erster Start nach einem Funk-Update?
   {
     esp_ota_img_states_t st;
-    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
-        st == ESP_OTA_IMG_PENDING_VERIFY)
+    fwPending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
+                st == ESP_OTA_IMG_PENDING_VERIFY;
+    if (fwPending)
       Serial.println("[FW] Neue Firmware – wird nach der Registrierung bestaetigt (sonst Rollback)");
   }
 
@@ -1346,7 +1676,7 @@ void setup() {
   // LED init
 #ifdef LED_NEOPIXEL
   strip.begin();
-  strip.setBrightness(80);
+  strip.setBrightness(LED_BRIGHTNESS);
   strip.show();
 #else
   pinMode(LED_R_PIN, OUTPUT);
@@ -1357,13 +1687,65 @@ void setup() {
   // Button
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
+#if defined(ARDUINO_XIAO_ESP32C6) && XIAO_EXT_ANTENNA
+  digitalWrite(WIFI_ANT_CONFIG, HIGH);   // externe Antenne (U.FL) statt Platinen-Antenne
+  Serial.println("[FUNK] Externe Antenne (U.FL) aktiv");
+#endif
+
+  // Akku + Ladegeraet
+#if CHARGE_MODE
+  pinMode(PWR_DETECT_PIN, INPUT);        // externer Spannungsteiler 68k/100k, kein interner Pull
+  extRaw = extPower = pwrDetectRaw();
+  extRawSince = millis();
+#endif
+#if BATTERY_MONITOR
+  analogReadMilliVolts(BAT_ADC_PIN);     // ADC einrichten (erster Wert verworfen)
+#endif
+  batService(true);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)
+    Serial.println("[AKKU] Aufgewacht: Ladegeraet/USB angeschlossen");
+#if BATTERY_MONITOR
+  if (batMv == 0)
+    Serial.println("[AKKU] Keine gueltige Akkuspannung an BAT_ADC_PIN – Spannungsteiler angeschlossen? "
+                   "(ohne Teiler in config.h BATTERY_MONITOR 0 setzen)");
+  else if (!extPower && BAT_CUTOFF_MV > 0 && batMv < BAT_CUTOFF_MV - 100) {
+    Serial.println("[AKKU] Akku zu leer zum Starten");
+    shutdownLowBattery();                // kommt nicht zurueck
+  }
+#endif
+
   // Startup blink
   applyColor(0xFF8000); delay(200); applyColor(0); delay(200);
   applyColor(0xFF8000); delay(200); applyColor(0);
 
-  // Funk: WLAN-Station (nicht verbunden) + ESP-NOW
   rxQueue = xQueueCreate(RX_QUEUE_LEN, sizeof(RxItem));
-  if (rxQueue == NULL || !radioStart()) {
+  if (rxQueue == NULL) {
+    Serial.println("[FUNK] Speicher fehlt – Neustart in 3 s");
+    applyColor(COLORS[COL_RED]);
+    delay(3000);
+    ESP.restart();
+  }
+  btnNonce = (uint8_t)random(1, 256);
+
+#if CHARGE_MODE
+  if (extPower && fwPending) {
+    // Direkt nach einem Funk-Update am Ladegeraet: erst beim Master zurueckmelden, sonst gilt
+    // das Update dort als fehlgeschlagen. Spielbetrieb, bis das Ladegeraet entfernt wird.
+    chargeOverride = true;
+    Serial.println("[AKKU] Ladegeraet/USB erkannt, aber neue Firmware – melde mich zuerst beim Master");
+  } else if (extPower) {
+    // Am Ladegeraet/USB eingeschaltet: gleich in den Lademodus (Funk bleibt aus)
+    Serial.println("[AKKU] Ladegeraet/USB beim Start erkannt (D1/PWR_DETECT_PIN = HIGH). "
+                   "Ohne Spannungsteiler an diesem Pin: in config.h CHARGE_MODE 0 setzen.");
+    enterChargeMode("beim Start am Ladegeraet/USB");
+    return;
+  }
+#else
+  (void)fwPending;
+#endif
+
+  // Funk: WLAN-Station (nicht verbunden) + ESP-NOW
+  if (!radioStart()) {
     Serial.println("[FUNK] Start fehlgeschlagen – Neustart in 3 s");
     applyColor(COLORS[COL_RED]);
     delay(3000);
@@ -1374,11 +1756,22 @@ void setup() {
 
   // Erste Registrierung mit Zufallspause, damit nicht alle Nodes gleichzeitig
   // senden (z.B. nach gemeinsamem Einschalten). Ohne gespeicherten Master: sofort scannen.
-  btnNonce = (uint8_t)random(1, 256);
   enterSearch("Start", 1000, false);
 }
 
 void loop() {
+  powerService();
+  if (chargeMode) {
+    // Lademodus: nur Ladeanzeige + Taste (Taste = trotzdem spielen)
+    if (buttonPressed()) {
+      exitChargeMode("Taste gedrueckt – spiele trotz Ladegeraet", true);
+    } else {
+      chargeDisplayService();
+      if (!fwValid && millis() >= ROLLBACK_OK_MS) markFwValid("90 s Laufzeit");
+      delay(10);
+      return;
+    }
+  }
   rxService();
   if (otaRequested) {
     otaRequested = false;

@@ -9,9 +9,9 @@
 
 // Firmware-Version (Master und Nodes werden gemeinsam versioniert).
 #define CTF_FW_MAJOR   3
-#define CTF_FW_MINOR   0
+#define CTF_FW_MINOR   1
 #define CTF_FW_PATCH   0
-#define CTF_FW_VERSION "3.0.0"
+#define CTF_FW_VERSION "3.1.0"
 
 // Spiel-Protokoll: steht bei PKT_REGISTER im Feld nodeId und bei PKT_ACK in data[1].
 // Unterschiedliche Protokolle -> Node laeuft im "Update-Modus" (nur Firmware-Update).
@@ -100,6 +100,28 @@ struct CtfFrame {
 #define PKT_OTA_STATUS 0x0E  // N->M  nodeId=ID, data[0]=OTA_ST_*, data[1]=Fortschritt %, data[2]=OTA_ERR_* [EINGEFROREN]
 #define PKT_PONG       0x0F  // M->N  Antwort auf PKT_STATUS: nodeId=ID, data[0]=aktuelle Soll-LED-Seq      [EINGEFROREN]
 // Neue Pakettypen ab 0x10.
+#define PKT_POWER      0x10  // N->M  (ab v3.1) nodeId=ID, data[0..1]=Akkuspannung mV (uint16 LE, 0 = nicht gemessen),
+                              //        data[2]=Ladestand % (0..100, 0xFF = unbekannt), data[3]=PWR_* Bits,
+                              //        data[4..5]=Chip-Typ der Node (uint16 LE, wie im .bin-Kopf: 0=ESP32, 13=ESP32-C6).
+                              //        Alle 10 s, sofort bei Aenderung der PWR-Bits, vor Lademodus/Abschaltung 3x.
+                              //        Keine Antwort. Aeltere Master ignorieren das Paket.
+
+// PWR_* (PKT_POWER data[3])
+#define PWR_HAS_BATT    0x01  // Node misst eine Akkuspannung
+#define PWR_EXT         0x02  // externe Versorgung (USB-C oder Ladestation) erkannt
+#define PWR_CHARGE_MODE 0x04  // Node geht in den Lademodus (Funk + LEDs aus) bzw. ist darin
+#define PWR_LOW         0x08  // Akku fast leer
+#define PWR_SHUTDOWN    0x10  // Akku leer: Node schaltet sich ab (Tiefentladeschutz)
+
+// Chip-Typen (Bytes 12..13 im .bin-Kopf = CONFIG_IDF_FIRMWARE_CHIP_ID)
+#define CHIP_ESP32     0
+#define CHIP_ESP32S2   2
+#define CHIP_ESP32C3   5
+#define CHIP_ESP32S3   9
+#define CHIP_ESP32C2  12
+#define CHIP_ESP32C6  13
+#define CHIP_ESP32C5  23
+#define CHIP_UNKNOWN  0xFFFF
 
 // LED-Sequenznummer (data[5] bei SET_LED/SET_BAR/SET_SPLIT): wie v2
 //  - Master zaehlt je Node 1..255 (0 wird uebersprungen) bei jeder Aenderung des Soll-Zustands.
